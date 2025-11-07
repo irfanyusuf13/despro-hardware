@@ -13,8 +13,9 @@ LiquidCrystal_I2C lcd(0x27, 16, 2);
 // ====== WIFI & API ======
 const char* ssid = "Wokwi-GUEST";
 const char* password = "";
-const char* BASE_GET_PELAJAR = "";
-const char* BASE_PUT_AMBIL   = "";
+const char* BASE_GET_PELAJAR = "https://group4-backend-despro.vercel.app/getAllPelajar";
+const char* BASE_GET_RFID    = "https://group4-backend-despro.vercel.app/getAllPelajarbyRFID";
+const char* BASE_PUT_AMBIL   = "https://group4-backend-despro.vercel.app/ambilMakan";
 
 void successTone() {
   tone(BUZZER_PIN, 1000, 200);
@@ -53,6 +54,24 @@ bool fetchAllPelajar(String& payload) {
     http.end();
     return false;
   }
+}
+
+bool fetchPelajarByRFID(const String& rfid, String& payload, int& httpCodeOut) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  HTTPClient http;
+  http.begin(BASE_GET_BY_RFID);
+  http.addHeader("Content-Type", "application/json");
+
+  String body = String("{\"RFID_number\":\"") + rfid + "\"}";
+  int httpCode = http.POST(body);
+  httpCodeOut = httpCode;
+
+  Serial.print("POST /getAllPelajarbyRFID code: ");
+  Serial.println(httpCode);
+
+  payload = http.getString();
+  http.end();
+  return (httpCode == 200);
 }
 
 
@@ -108,94 +127,120 @@ void setup() {
 
 void loop() {
   if (Serial.available() <= 0) return;
-
   String uidString = Serial.readStringUntil('\n');
   uidString.trim();
   uidString.toUpperCase();
-
   Serial.print("UID Input: ");
   Serial.println(uidString);
-
+  
   String payload;
-  if (!fetchAllPelajar(payload)) return;
-
-  StaticJsonDocument<8192> doc;
-  DeserializationError error = deserializeJson(doc, payload);
-  if (error) {
-    Serial.print("Parsing Error: ");
-    Serial.println(error.f_str());
-    return;
-  }
-  JsonArray arr = doc["data"].as<JsonArray>();
-  if (arr.isNull()) {
-    Serial.println("Field 'data' tidak ada / null");
-    return;
-  }
-
-  bool found = false;
-
-  for (JsonObject obj : arr) {
-    const char* rfid_number = obj["RFID_number"] | "";
-    if (uidString != String(rfid_number)) continue;
-
-    found = true;
-
-    const char* nama    = obj["nama"]     | "";
-    const char* sekolah = obj["sekolah"]  | "";
-    int slot            = obj["slot_makan"] | 0;
-    int pilihan         = obj["pilihan_makanan"] | 0;
-    const char* email   = obj["email"]    | "";
-
-    Serial.println("=== DATA DITEMUKAN ===");
-    Serial.printf("Nama: %s\n", nama);
-    Serial.printf("Sekolah: %s\n", sekolah);
-    Serial.printf("Slot Makan: %d\n", slot);
-    Serial.printf("Pilihan Makanan (ID): %d\n", pilihan);
+  int httpCode = 0;
+  bool ok = fetchPelajarByRFID(uidString, payload, httpCode);
+  if (!ok) {
+    Serial.println("Gagal ambil data by RFID. Payload:");
+    Serial.println(payload);
 
     lcd.clear();
     lcd.setCursor(0, 0);
-    lcd.print(nama);
-    lcd.setCursor(0, 1);
-    lcd.print("Slot: ");
-    lcd.print(slot);
 
-    if (slot > 0) {
-      if (pilihan == 21) {             
-        successTone();
-        Serial.println("Dispense: RELAY1 (ID=1)");
-        digitalWrite(RELAY1_PIN, LOW);
-        delay(3000);
-        digitalWrite(RELAY1_PIN, HIGH);
-        if (!putAmbilMakan(String(email))) {
-          Serial.println("Warning: PUT ambilMakan gagal");
-        }
-      } else if (pilihan == 2) {       
-        successTone();
-        Serial.println("Dispense: RELAY2 (ID=2)");
-        digitalWrite(RELAY2_PIN, LOW);
-        delay(3000);
-        digitalWrite(RELAY2_PIN, HIGH);
-
-        if (!putAmbilMakan(String(email))) {
-          Serial.println("Warning: PUT ambilMakan gagal");
-        }
-      } else {
-        errorTone();
-        Serial.println("Access Denied (pilihan_makanan bukan 1/2)");
-      }
-    } else {
+    if (httpCode == 404) {
+      lcd.print("Kartu belum");
+      lcd.setCursor(0, 1);
+      lcd.print("terdaftar");
       errorTone();
-      Serial.println("Access Denied (Jatah slot habis)");
+    } else if (httpCode == 400) {
+      lcd.print("RFID invalid");
+      lcd.setCursor(0, 1);
+      lcd.print("Coba lagi");
+      errorTone();
+    } else {
+      lcd.print("Server error");
+      lcd.setCursor(0, 1);
+      lcd.print("Coba lagi");
+      errorTone();
     }
-    break;
+    return;
   }
 
-  if (!found) {
+  // Sukses 200 -> parse "data" object
+  StaticJsonDocument<2048> doc;
+  DeserializationError jerr = deserializeJson(doc, payload);
+  if (jerr) {
+    Serial.print("Parsing Error: ");
+    Serial.println(jerr.f_str());
     lcd.clear();
     lcd.setCursor(0, 0);
-    lcd.print("Access Denied");
-    lcd.setCursor(0, 1);
-    lcd.print("Data tidak ditemukan");
+    lcd.print("Parse JSON err");
     errorTone();
+    return;
+  }
+
+  JsonObject pelajar = doc["data"].as<JsonObject>();
+  if (pelajar.isNull()) {
+    Serial.println("Field data null");
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Data kosong");
+    errorTone();
+    return;
+  }
+
+  const char* nama      = pelajar["nama"]     | "";
+  const char* sekolah   = pelajar["sekolah"]  | "";
+  int slot              = pelajar["slot_makan"] | 0;
+  bool hasPilihan       = !pelajar["pilihan_makanan"].isNull();
+  int pilihan           = hasPilihan ? (int)pelajar["pilihan_makanan"] : 0;
+  const char* email     = pelajar["email"]    | "";
+
+  Serial.println("=== DATA DITEMUKAN (by RFID) ===");
+  Serial.printf("Nama: %s\n", nama);
+  Serial.printf("Sekolah: %s\n", sekolah);
+  Serial.printf("Slot Makan: %d\n", slot);
+  Serial.printf("Pilihan Makanan (ID): %s\n", hasPilihan ? String(pilihan).c_str() : "null");
+
+
+  if (slot <= 0) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Slot sudah habis");
+    lcd.setCursor(0, 1);
+    lcd.print(nama);
+    errorTone();
+    return;
+  }
+
+  if (!hasPilihan) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Belum pilih");
+    lcd.setCursor(0, 1);
+    lcd.print("makanan");
+    errorTone();
+    return;
+  }
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Kartu");
+  lcd.setCursor(0, 1);
+  lcd.print("Terdeteksi!");
+  successTone();
+
+  dispenseByPilihan(pilihan);
+
+  if (!putAmbilMakan(String(email))) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("AmbilMakan fail");
+    lcd.setCursor(0, 1);
+    lcd.print("Cek server");
+    Serial.println("Warning: PUT ambilMakan gagal");
+  } else {
+   
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Berhasil ambil!");
+    lcd.setCursor(0, 1);
+    lcd.print(nama);
   }
 }

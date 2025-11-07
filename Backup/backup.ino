@@ -3,23 +3,30 @@
 #include <LiquidCrystal_I2C.h>
 #include <ArduinoJson.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
-#define SS_PIN      5
-#define RST_PIN     15
-#define BUZZER_PIN  4
-#define RELAY1_PIN  33
-#define RELAY2_PIN  26
 
+// ================== PINOUT ==================
+#define SS_PIN       5
+#define RST_PIN      15
+#define BUZZER_PIN   4
+#define RELAY1_PIN   33
+#define RELAY2_PIN   26
+
+// ================== OBJECTS ==================
 MFRC522 rfid(SS_PIN, RST_PIN);
-MFRC522::MIFARE_Key key;
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 
 // ================== WIFI & API ==================
-const char* ssid = "Kazoku_EXT"; 
-const char* password = "nept2908";
+const char* WIFI_SSID = "Kazoku_EXT";
+const char* WIFI_PASS = "nept2908";
 
-const char* URL_GET_PELAJAR = "";
+const char* URL_GET_BY_RFID = "";
 const char* URL_PUT_AMBIL   = "";
+
+// ================== RELAY BEHAVIOR ==================
+const bool RELAY_ACTIVE_LOW = true;   // relay aktif saat LOW
+const uint32_t DISPENSE_MS  = 3000;   // lama nyala motor/relay
 
 // ================== BUZZER ==================
 void successTone() {
@@ -34,156 +41,208 @@ void errorTone() {
   noTone(BUZZER_PIN);
 }
 
-// ================== WIFI & HTTP HELPERS ==================
-void ensureWiFi() {
+// ================== WIFI ==================
+void ensureWiFi(uint8_t max_retry = 20) {
   if (WiFi.status() == WL_CONNECTED) return;
-  WiFi.begin(ssid, password);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  lcd.clear(); lcd.setCursor(0,0); lcd.print("Connecting WiFi");
   Serial.print("Connecting WiFi");
-  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
-  Serial.println("\nWiFi connected");
+  uint8_t tries = 0;
+  while (WiFi.status() != WL_CONNECTED && tries < max_retry) { delay(500); Serial.print("."); tries++; }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("WiFi OK, IP: "); Serial.println(WiFi.localIP());
+    lcd.clear(); lcd.setCursor(0,0); lcd.print("WiFi connected");
+    lcd.setCursor(0,1); lcd.print(WiFi.localIP().toString());
+    delay(600);
+  } else {
+    Serial.println("WiFi FAIL");
+    lcd.clear(); lcd.setCursor(0,0); lcd.print("WiFi gagal");
+    errorTone();
+  }
 }
 
-bool httpGetAllPelajar(String &payloadOut) {
-  ensureWiFi();
-  HTTPClient http;
-  http.begin(URL_GET_PELAJAR);
-  int code = http.GET();
-  if (code == 200) {
-    payloadOut = http.getString();
-    http.end();
-    return true;
+// ================== RELAY HELPERS ==================
+inline void relayOff(uint8_t pin) { digitalWrite(pin, RELAY_ACTIVE_LOW ? HIGH : LOW); }
+inline void relayOn(uint8_t pin)  { digitalWrite(pin, RELAY_ACTIVE_LOW ? LOW  : HIGH); }
+void pulseRelay(uint8_t pin, uint32_t ms) { relayOn(pin); delay(ms); relayOff(pin); }
+
+// ================== UID FORMAT ==================
+String formatUIDUpperSpaced(const MFRC522::Uid &uid) {
+  String s;
+  for (byte i = 0; i < uid.size; i++) {
+    if (uid.uidByte[i] < 0x10) s += "0";
+    s += String(uid.uidByte[i], HEX);
+    if (i < uid.size - 1) s += " ";
   }
-  Serial.printf("GET getAllPelajar failed: %d\n", code);
-  http.end();
+  s.toUpperCase();
+  return s;
+}
+
+// ================== HTTP (HTTPS) ==================
+bool httpPostByRFID(const String &uid, String &respOut, int &codeOut, uint8_t max_retry = 2) {
+  ensureWiFi();
+  WiFiClientSecure client; client.setTimeout(15000); client.setInsecure();
+
+  HTTPClient http;
+  String body = String("{\"RFID_number\":\"") + uid + "\"}";
+
+  for (uint8_t attempt = 0; attempt <= max_retry; ++attempt) {
+    if (!http.begin(client, URL_GET_BY_RFID)) { Serial.println("[HTTP] begin() fail"); delay(300); continue; }
+    http.addHeader("Content-Type", "application/json");
+    codeOut = http.POST(body);
+    respOut = http.getString();
+    http.end();
+
+    Serial.printf("POST /getAllPelajarbyRFID -> code: %d\n", codeOut);
+    if (codeOut > 0) return true;
+    delay(300);
+  }
   return false;
 }
 
-bool httpPutAmbilMakan(const String &email) {
+bool httpPutAmbilMakan(const String &email, int &codeOut) {
   ensureWiFi();
+  WiFiClientSecure client; client.setTimeout(15000); client.setInsecure();
+
   HTTPClient http;
-  http.begin(URL_PUT_AMBIL);
+  if (!http.begin(client, URL_PUT_AMBIL)) { Serial.println("[HTTP] begin() fail (PUT)"); return false; }
   http.addHeader("Content-Type", "application/json");
   String body = String("{\"email\":\"") + email + "\"}";
-  int code = http.PUT(body);
-  Serial.printf("PUT /ambilMakan code: %d\n", code);
+  codeOut = http.PUT(body);
   String resp = http.getString();
-  Serial.println("Resp ambilMakan: " + resp);
   http.end();
-  return code == 200;
+
+  Serial.printf("PUT /ambilMakan -> code: %d\n", codeOut);
+  Serial.println("Resp: " + resp);
+  return (codeOut == 200);
 }
 
 // ================== SETUP ==================
 void setup() {
   Serial.begin(115200);
-  SPI.begin();
-  rfid.PCD_Init();
 
-  lcd.init();
-  lcd.backlight();
-  lcd.setCursor(0, 0); lcd.print("Vending Machine");
+  lcd.init(); lcd.backlight();
+  lcd.setCursor(0,0); lcd.print("Vending Machine");
+  lcd.setCursor(0,1); lcd.print("Init...");
 
-  pinMode(BUZZER_PIN, OUTPUT); digitalWrite(BUZZER_PIN, LOW);
+  pinMode(BUZZER_PIN, OUTPUT); noTone(BUZZER_PIN);
   pinMode(RELAY1_PIN, OUTPUT); pinMode(RELAY2_PIN, OUTPUT);
-  digitalWrite(RELAY1_PIN, HIGH);  // relay off (active LOW)
-  digitalWrite(RELAY2_PIN, HIGH);
+  relayOff(RELAY1_PIN); relayOff(RELAY2_PIN);
 
-  for (byte i = 0; i < 6; i++) key.keyByte[i] = 0xFF;
+  SPI.begin(); // ESP32 default SCK=18 MISO=19 MOSI=23
+  rfid.PCD_Init(SS_PIN, RST_PIN);
+  delay(50);
+  Serial.println("RFID ready");
 
   ensureWiFi();
-  Serial.println("Init selesai. Scan kartu...");
+
+  lcd.clear(); lcd.setCursor(0,0); lcd.print("Scan kartu...");
 }
 
 // ================== LOOP ==================
 void loop() {
   if (!rfid.PICC_IsNewCardPresent()) return;
   if (!rfid.PICC_ReadCardSerial())   return;
-  String uidString = "";
-  for (byte i = 0; i < rfid.uid.size; i++) {
-    if (rfid.uid.uidByte[i] < 0x10) uidString += "0";
-    uidString += String(rfid.uid.uidByte[i], HEX);
-    if (i < rfid.uid.size - 1) uidString += " ";
-  }
-  uidString.toUpperCase();
-  Serial.println("UID: " + uidString);
-  String payload;
-  if (!httpGetAllPelajar(payload)) {
+
+  String uid = formatUIDUpperSpaced(rfid.uid);
+  Serial.println("UID: " + uid);
+
+  lcd.clear(); lcd.setCursor(0,0); lcd.print("Membaca kartu");
+  lcd.setCursor(0,1); lcd.print(uid);
+
+  String resp; int httpCode = -1;
+  bool ok = httpPostByRFID(uid, resp, httpCode);
+  if (!ok) { Serial.println("HTTP POST gagal (koneksi)");
+    lcd.clear(); lcd.setCursor(0,0); lcd.print("Koneksi gagal"); errorTone(); goto EXIT_CARD; }
+
+  Serial.println("Resp: " + resp);
+
+  if (httpCode == 404) { lcd.clear(); lcd.setCursor(0,0); lcd.print("Kartu belum");
+    lcd.setCursor(0,1); lcd.print("terdaftar"); errorTone(); goto EXIT_CARD; }
+  else if (httpCode == 400) { lcd.clear(); lcd.setCursor(0,0); lcd.print("RFID invalid");
+    lcd.setCursor(0,1); lcd.print("Coba lagi"); errorTone(); goto EXIT_CARD; }
+  else if (httpCode != 200) { lcd.clear(); lcd.setCursor(0,0); lcd.print("Server error");
+    lcd.setCursor(0,1); lcd.print(String("Code ")+httpCode); errorTone(); goto EXIT_CARD; }
+
+  StaticJsonDocument<4096> doc;
+  DeserializationError jerr = deserializeJson(doc, resp);
+  if (jerr) { Serial.print("JSON parse error: "); Serial.println(jerr.f_str());
+    lcd.clear(); lcd.setCursor(0,0); lcd.print("Parse JSON err"); errorTone(); goto EXIT_CARD; }
+
+  JsonObject pelajar = doc["data"].as<JsonObject>();
+  if (pelajar.isNull()) { Serial.println("Field 'data' null");
+    lcd.clear(); lcd.setCursor(0,0); lcd.print("Data kosong"); errorTone(); goto EXIT_CARD; }
+
+  const char* nama    = pelajar["nama"]    | "";
+  const char* sekolah = pelajar["sekolah"] | "";
+  int slot            = pelajar["slot_makan"] | 0;
+  bool isPilihanNull  = pelajar["pilihan_makanan"].isNull();
+  int pilihan         = isPilihanNull ? 0 : (int)pelajar["pilihan_makanan"];
+  const char* email   = pelajar["email"]   | "";
+
+  Serial.println("=== DATA DITEMUKAN (by RFID) ===");
+  Serial.printf("Nama: %s\n", nama);
+  Serial.printf("Sekolah: %s\n", sekolah);
+  Serial.printf("Slot: %d\n", slot);
+  Serial.printf("Pilihan(ID): %s\n", isPilihanNull ? "null" : String(pilihan).c_str());
+
+  if (slot <= 0) {
+    lcd.clear(); lcd.setCursor(0,0); lcd.print("Slot sudah habis");
+    lcd.setCursor(0,1); lcd.print(nama);
     errorTone();
-    lcd.clear(); lcd.setCursor(0,0); lcd.print("ERR get pelajar");
-    goto HALT;
+    goto EXIT_CARD;
   }
-
-  DynamicJsonDocument doc(16384);
-  DeserializationError err = deserializeJson(doc, payload);
-  if (err) {
-    Serial.print("JSON parse error: "); Serial.println(err.f_str());
+  if (isPilihanNull) {
+    lcd.clear(); lcd.setCursor(0,0); lcd.print("Belum pilih");
+    lcd.setCursor(0,1); lcd.print("makanan");
     errorTone();
-    lcd.clear(); lcd.setCursor(0,0); lcd.print("ERR parse JSON");
-    goto HALT;
+    goto EXIT_CARD;
   }
 
-  JsonArray arr = doc["data"].as<JsonArray>();  
-  if (arr.isNull()) {
-    Serial.println("Field 'data' null");
+  lcd.clear(); lcd.setCursor(0,0); lcd.print("Kartu terdeteksi");
+  lcd.setCursor(0,1); lcd.print(nama);
+  successTone();
+
+
+  bool dispensed = false;
+  if (pilihan == 21) {
+    Serial.println("Motor 1 On (RELAY1)");
+    lcd.clear(); lcd.setCursor(0,0); lcd.print("Ambil: Slot#1");
+    pulseRelay(RELAY1_PIN, DISPENSE_MS);
+    dispensed = true;
+  } else if (pilihan == 2) {
+    Serial.println("Motor 2 On (RELAY2)");
+    lcd.clear(); lcd.setCursor(0,0); lcd.print("Ambil: Slot#2");
+    pulseRelay(RELAY2_PIN, DISPENSE_MS);
+    dispensed = true;
+  } else {
+    Serial.printf("Pilihan makanan tidak valid: %d\n", pilihan);
+    lcd.clear(); lcd.setCursor(0,0); lcd.print("Menu tdk dikenali");
+    lcd.setCursor(0,1); lcd.print(String("ID: ")+String(pilihan));
     errorTone();
-    lcd.clear(); lcd.setCursor(0,0); lcd.print("Data kosong");
-    goto HALT;
+    goto EXIT_CARD;
   }
 
-  bool found = false;
-
-  for (JsonObject obj : arr) {
-    const char* rfid_number = obj["RFID_number"] | "";
-    if (uidString != String(rfid_number)) continue;
-
-    found = true;
-
-    const char* nama    = obj["nama"]    | "-";
-    const char* sekolah = obj["sekolah"] | "-";
-    const char* email   = obj["email"]   | "";
-    int slot            = obj["slot_makan"]       | 0;
-    int pilihan         = obj["pilihan_makanan"]  | 0;
-
-    Serial.println("=== DATA DITEMUKAN ===");
-    Serial.printf("Nama: %s\n", nama);
-    Serial.printf("Sekolah: %s\n", sekolah);
-    Serial.printf("Slot: %d | Pilihan(ID): %d\n", slot, pilihan);
-
-    lcd.clear();
-    lcd.setCursor(0,0); lcd.print(nama);
-    lcd.setCursor(0,1); lcd.print("Slot: "); lcd.print(slot); lcd.print(" P:"); lcd.print(pilihan);
-
-    if (slot > 0) {
-      if (pilihan == 1) {
-        successTone();
-        Serial.println("Dispense: RELAY1 (ID=1)");
-        digitalWrite(RELAY1_PIN, LOW); delay(3000); digitalWrite(RELAY1_PIN, HIGH);
-        if (!httpPutAmbilMakan(String(email))) Serial.println("WARN: ambilMakan gagal");
-      } else if (pilihan == 2) {
-        successTone();
-        Serial.println("Dispense: RELAY2 (ID=2)");
-        digitalWrite(RELAY2_PIN, LOW); delay(3000); digitalWrite(RELAY2_PIN, HIGH);
-        if (!httpPutAmbilMakan(String(email))) Serial.println("WARN: ambilMakan gagal");
-      } else {
-        errorTone();
-        Serial.println("Access Denied: pilihan_makanan tidak valid untuk 2 relay");
-        lcd.clear(); lcd.setCursor(0,0); lcd.print("Pilihan tdk valid");
-      }
+  if (dispensed) {
+    int putCode = -1;
+    bool putOK = httpPutAmbilMakan(String(email), putCode);
+    if (!putOK) {
+      Serial.println("WARN: PUT ambilMakan gagal");
+      lcd.clear(); lcd.setCursor(0,0); lcd.print("AmbilMakan fail");
+      lcd.setCursor(0,1); lcd.print("Cek server");
     } else {
-      errorTone();
-      Serial.println("Access Denied: slot habis");
-      lcd.clear(); lcd.setCursor(0,0); lcd.print("Slot habis");
+      lcd.clear(); lcd.setCursor(0,0); lcd.print("Berhasil ambil!");
+      lcd.setCursor(0,1); lcd.print(nama);
     }
-    break;
   }
 
-  if (!found) {
-    errorTone();
-    Serial.println("Access Denied: Data tidak ditemukan");
-    lcd.clear(); lcd.setCursor(0,0); lcd.print("Access Denied");
-    lcd.setCursor(0,1); lcd.print("Data tidak ada");
-  }
-
-HALT:
+EXIT_CARD:
   rfid.PICC_HaltA();
   rfid.PCD_StopCrypto1();
+  delay(800);
+  lcd.clear(); lcd.setCursor(0,0); lcd.print("Scan kartu...");
 }
