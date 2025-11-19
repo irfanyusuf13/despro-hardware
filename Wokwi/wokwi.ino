@@ -13,9 +13,9 @@ LiquidCrystal_I2C lcd(0x27, 16, 2);
 // ====== WIFI & API ======
 const char* ssid = "Wokwi-GUEST";
 const char* password = "";
-const char* BASE_GET_PELAJAR = "https://group4-backend-despro.vercel.app/getAllPelajar";
-const char* BASE_GET_RFID    = "https://group4-backend-despro.vercel.app/getAllPelajarbyRFID";
-const char* BASE_PUT_AMBIL   = "https://group4-backend-despro.vercel.app/ambilMakan";
+const char* BASE_GET_PELAJAR = "";
+const char* BASE_GET_RFID    = "";
+const char* BASE_PUT_AMBIL   = "";
 
 void successTone() {
   tone(BUZZER_PIN, 1000, 200);

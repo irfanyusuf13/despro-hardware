@@ -21,8 +21,8 @@ LiquidCrystal_I2C lcd(0x27, 16, 2);
 const char* WIFI_SSID = "Kazoku_EXT";
 const char* WIFI_PASS = "nept2908";
 
-const char* URL_GET_BY_RFID = "";
-const char* URL_PUT_AMBIL   = "";
+const char* URL_GET_BY_RFID = "https://group4-backend-despro.vercel.app/getAllPelajarbyRFID";
+const char* URL_PUT_AMBIL   = "https://group4-backend-despro.vercel.app/ambilMakan";
 
 // ================== RELAY BEHAVIOR ==================
 const bool RELAY_ACTIVE_LOW = true;   // relay aktif saat LOW

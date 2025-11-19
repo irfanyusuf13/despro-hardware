@@ -21,8 +21,8 @@ LiquidCrystal_I2C lcd(0x27, 16, 2);
 const char* WIFI_SSID = "Kazoku_EXT";
 const char* WIFI_PASS = "nept2908";
 
-const char* URL_GET_ALL   = "";  
-const char* URL_PUT_AMBIL = "";
+const char* URL_GET_ALL   = "https://group4-backend-despro.vercel.app/getAllPelajar";  
+const char* URL_PUT_AMBIL = "https://group4-backend-despro.vercel.app/ambilMakan";
 
 // ================== RELAY BEHAVIOR ==================
 const bool RELAY_ACTIVE_LOW = true;
@@ -249,12 +249,12 @@ void loop() {
   successTone();
 
   bool dispensed = false;
-  if (pilihan == 19) {
+  if (pilihan == 22) {
     Serial.println("Motor 1 On (RELAY1)");
     lcd.clear(); lcd.setCursor(0,0); lcd.print("Ambil: Slot#1");
     pulseRelay(RELAY1_PIN, DISPENSE_MS);
     dispensed = true;
-  } else if (pilihan == 20) {
+  } else if (pilihan == 23) {
     Serial.println("Motor 2 On (RELAY2)");
     lcd.clear(); lcd.setCursor(0,0); lcd.print("Ambil: Slot#2");
     pulseRelay(RELAY2_PIN, DISPENSE_MS);
